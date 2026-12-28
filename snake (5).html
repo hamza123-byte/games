@@ -1,0 +1,320 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Snake · Games</title>
+<meta name="theme-color" content="#0d0f14">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230d0f14'/%3E%3Ccircle cx='16' cy='16' r='7' fill='%237cc4ff'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css">
+<script type="importmap">
+{ "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js" } }
+</script>
+</head>
+<body class="play">
+
+<header class="topbar">
+  <a class="back" href="./" aria-label="Back to games">←</a>
+  <span class="name">Snake</span>
+  <div class="stats">
+    <span class="stat" id="stat">0</span>
+  </div>
+  <button class="btn" id="restart" type="button">Restart</button>
+</header>
+
+<div id="stage">
+  <p class="hint">Swipe or tap an arrow to start</p>
+
+  <div class="overlay" id="overlay" hidden>
+    <div class="panel">
+      <p class="eyebrow" id="ov-eyebrow">Crashed</p>
+      <h2 id="ov-title">Score 0</h2>
+      <p id="ov-text">You hit a wall.</p>
+      <button class="primary" id="ov-again" type="button">Play again</button>
+      <a class="link" href="./">All games</a>
+    </div>
+  </div>
+
+  <div class="dpad" id="dpad">
+    <button class="up" data-dir="up" aria-label="Up" type="button">▲</button>
+    <button class="left" data-dir="left" aria-label="Left" type="button">◀</button>
+    <button class="down" data-dir="down" aria-label="Down" type="button">▼</button>
+    <button class="right" data-dir="right" aria-label="Right" type="button">▶</button>
+  </div>
+</div>
+
+<script type="module">
+import * as THREE from "three";
+import { onSwipe, onArrowKeys } from "./controls.js";
+
+const N = 13;                 // cells per side
+const BG = 0x0d0f14;
+const ACCENT = 0x7cc4ff;
+const FOOD = 0xffcc66;
+
+const stage = document.getElementById("stage");
+const statEl = document.getElementById("stat");
+const overlay = document.getElementById("overlay");
+const ovEyebrow = document.getElementById("ov-eyebrow");
+const ovTitle = document.getElementById("ov-title");
+const ovText = document.getElementById("ov-text");
+const restartBtn = document.getElementById("restart");
+const againBtn = document.getElementById("ov-again");
+const dpad = document.getElementById("dpad");
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+stage.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(BG);
+scene.fog = new THREE.Fog(BG, 40, 90);
+
+const camera = new THREE.PerspectiveCamera(50, 1, 0.1, 300);
+const ELEV = (60 * Math.PI) / 180;
+
+scene.add(new THREE.HemisphereLight(0xa8c8ff, 0x0b0d12, 1.2));
+const sun = new THREE.DirectionalLight(0xffffff, 2.3);
+sun.position.set(8, 18, 6);
+scene.add(sun);
+
+const world = new THREE.Group();
+scene.add(world);
+
+const floor = new THREE.Mesh(
+  new THREE.PlaneGeometry(N, N),
+  new THREE.MeshStandardMaterial({ color: 0x171c26, roughness: 1 })
+);
+floor.rotation.x = -Math.PI / 2;
+world.add(floor);
+
+const grid = new THREE.GridHelper(N, N, 0x33405a, 0x232c3c);
+grid.position.y = 0.012;
+world.add(grid);
+
+const wallMat = new THREE.MeshStandardMaterial({ color: 0x2b3341, roughness: 0.85 });
+const hWall = new THREE.BoxGeometry(N + 1, 0.9, 0.5);
+const vWall = new THREE.BoxGeometry(0.5, 0.9, N + 1);
+[[0, -N / 2 - 0.25, hWall], [0, N / 2 + 0.25, hWall], [-N / 2 - 0.25, 0, vWall], [N / 2 + 0.25, 0, vWall]]
+  .forEach(([x, z, g]) => {
+    const m = new THREE.Mesh(g, wallMat);
+    m.position.set(x, 0.45, z);
+    world.add(m);
+  });
+
+const segGeo = new THREE.BoxGeometry(0.84, 0.84, 0.84);
+const headMat = new THREE.MeshStandardMaterial({
+  color: ACCENT, roughness: 0.35, metalness: 0.25,
+  emissive: new THREE.Color(ACCENT).multiplyScalar(0.45),
+});
+const bodyMat = new THREE.MeshStandardMaterial({
+  color: 0x4d8fc0, roughness: 0.5, metalness: 0.15,
+  emissive: new THREE.Color(0x2a5f85).multiplyScalar(0.35),
+});
+const foodMat = new THREE.MeshStandardMaterial({
+  color: FOOD, roughness: 0.35, metalness: 0.5,
+  emissive: new THREE.Color(FOOD).multiplyScalar(0.55),
+});
+
+const food = new THREE.Mesh(new THREE.SphereGeometry(0.36, 20, 14), foodMat);
+world.add(food);
+
+const pool = [];
+
+let snake = [];
+let dir = { x: 1, z: 0 };
+let queue = [];
+let score = 0;
+let acc = 0;
+let interval = 0.26;
+let running = true;
+let over = false;
+let started = false;
+let viewDist = 30;
+let foodCell = { x: 0, z: 0 };
+
+function toWorld(c) {
+  return { x: c.x - (N - 1) / 2, z: c.z - (N - 1) / 2 };
+}
+
+function fitCamera() {
+  const vFov = (camera.fov * Math.PI) / 180;
+  const hFov = 2 * Math.atan(Math.tan(vFov / 2) * camera.aspect);
+  const w = N * 1.1;
+  const h = N * 1.1 * Math.sin(ELEV);
+  viewDist = Math.max(w / 2 / Math.tan(hFov / 2), h / 2 / Math.tan(vFov / 2));
+  camera.position.set(0, Math.sin(ELEV) * viewDist, Math.cos(ELEV) * viewDist);
+  camera.lookAt(0, 0, 0);
+  camera.far = viewDist * 4;
+  camera.updateProjectionMatrix();
+  scene.fog.near = viewDist * 1.1;
+  scene.fog.far = viewDist * 2.4;
+}
+
+function resize() {
+  const w = stage.clientWidth;
+  const h = stage.clientHeight;
+  if (!w || !h) return;
+  renderer.setSize(w, h, false);
+  renderer.domElement.style.width = "100%";
+  renderer.domElement.style.height = "100%";
+  camera.aspect = w / h;
+  fitCamera();
+}
+
+function freeCell() {
+  const taken = new Set(snake.map((c) => `${c.x},${c.z}`));
+  const open = [];
+  for (let x = 0; x < N; x++) {
+    for (let z = 0; z < N; z++) {
+      if (!taken.has(`${x},${z}`)) open.push({ x, z });
+    }
+  }
+  return open[Math.floor(Math.random() * open.length)] || null;
+}
+
+function placeFood() {
+  const cell = freeCell();
+  if (!cell) return;
+  foodCell = cell;
+  const p = toWorld(cell);
+  food.position.set(p.x, 0.45, p.z);
+  food.visible = true;
+}
+
+function setDir(name) {
+  const map = { up: { x: 0, z: -1 }, down: { x: 0, z: 1 }, left: { x: -1, z: 0 }, right: { x: 1, z: 0 } };
+  const next = map[name];
+  if (!next || over) return;
+  started = true;
+  const last = queue.length ? queue[queue.length - 1] : dir;
+  if (last.x === -next.x && last.z === -next.z) return;
+  if (last.x === next.x && last.z === next.z) return;
+  if (queue.length < 3) queue.push(next);
+}
+
+function endGame(title, text, eyebrow) {
+  over = true;
+  running = false;
+  ovEyebrow.textContent = eyebrow;
+  ovTitle.textContent = title;
+  ovText.textContent = text;
+  overlay.hidden = false;
+}
+
+function step() {
+  if (queue.length) dir = queue.shift();
+
+  const head = snake[0];
+  const next = { x: head.x + dir.x, z: head.z + dir.z };
+
+  if (next.x < 0 || next.z < 0 || next.x >= N || next.z >= N) {
+    endGame(`Score ${score}`, "You hit a wall.", "Crashed");
+    return;
+  }
+
+  const eating = next.x === foodCell.x && next.z === foodCell.z;
+  const body = eating ? snake : snake.slice(0, snake.length - 1);
+  if (body.some((c) => c.x === next.x && c.z === next.z)) {
+    endGame(`Score ${score}`, "You ran into yourself.", "Crashed");
+    return;
+  }
+
+  snake.unshift(next);
+  if (eating) {
+    score += 1;
+    statEl.textContent = `${score}`;
+    interval = Math.max(0.12, 0.26 - score * 0.008);
+    if (snake.length >= N * N) {
+      endGame(`Score ${score}`, "The whole board is snake.", "Full");
+      return;
+    }
+    placeFood();
+  } else {
+    snake.pop();
+  }
+}
+
+function draw() {
+  while (pool.length < snake.length) {
+    const m = new THREE.Mesh(segGeo, bodyMat);
+    world.add(m);
+    pool.push(m);
+  }
+  snake.forEach((cell, i) => {
+    const mesh = pool[i];
+    const p = toWorld(cell);
+    const shrink = 1 - Math.min(i / (snake.length * 2.5), 0.35);
+    mesh.visible = true;
+    mesh.position.set(p.x, 0.45, p.z);
+    mesh.scale.setScalar(shrink);
+    mesh.material = i === 0 ? headMat : bodyMat;
+  });
+  for (let i = snake.length; i < pool.length; i++) pool[i].visible = false;
+}
+
+function build() {
+  snake = [{ x: 6, z: 6 }, { x: 5, z: 6 }, { x: 4, z: 6 }];
+  dir = { x: 1, z: 0 };
+  queue = [];
+  score = 0;
+  acc = 0;
+  interval = 0.26;
+  running = true;
+  over = false;
+  started = false;
+  statEl.textContent = "0";
+  overlay.hidden = true;
+  placeFood();
+  draw();
+  resize();
+}
+
+const clock = new THREE.Clock();
+
+function tick() {
+  const dt = Math.min(clock.getDelta(), 0.1);
+
+  if (running && started) {
+    acc += dt;
+    while (acc >= interval && running) {
+      acc -= interval;
+      step();
+    }
+  }
+
+  draw();
+  food.position.y = 0.45 + Math.sin(performance.now() / 300) * 0.07;
+  food.rotation.y += dt * 1.2;
+
+  renderer.render(scene, camera);
+  requestAnimationFrame(tick);
+}
+
+dpad.addEventListener("click", (e) => {
+  const btn = e.target.closest("button[data-dir]");
+  if (btn) setDir(btn.dataset.dir);
+});
+
+onSwipe(stage, setDir);
+onArrowKeys(setDir);
+
+window.addEventListener("resize", resize);
+window.addEventListener("orientationchange", () => setTimeout(resize, 250));
+restartBtn.addEventListener("click", build);
+againBtn.addEventListener("click", build);
+
+build();
+tick();
+
+window.game = {
+  get score() { return score; },
+  get state() { return over ? "over" : "playing"; },
+  get length() { return snake.length; },
+  get head() { return snake[0]; },
+  get food() { return foodCell; },
+};
+</script>
+</body>
+</html>
