@@ -1,0 +1,329 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Maze · Games</title>
+<meta name="theme-color" content="#0d0f14">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230d0f14'/%3E%3Ccircle cx='16' cy='16' r='7' fill='%237cc4ff'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css">
+<script type="importmap">
+{ "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js" } }
+</script>
+</head>
+<body class="play">
+
+<header class="topbar">
+  <a class="back" href="./" aria-label="Back to games">←</a>
+  <span class="name">Maze</span>
+  <div class="stats">
+    <span class="stat" id="stat">0.0s</span>
+  </div>
+  <button class="btn" id="restart" type="button">Restart</button>
+</header>
+
+<div id="stage">
+  <p class="hint">Steer with the stick</p>
+
+  <div class="overlay" id="overlay" hidden>
+    <div class="panel">
+      <p class="eyebrow" id="ov-eyebrow">Cleared</p>
+      <h2 id="ov-title">You reached the ring</h2>
+      <p id="ov-text">Time 0.0s</p>
+      <button class="primary" id="ov-again" type="button">Play again</button>
+      <a class="link" href="./">All games</a>
+    </div>
+  </div>
+
+  <div class="stick" id="stick">
+    <div class="ring"></div>
+    <div class="knob" id="knob"></div>
+  </div>
+</div>
+
+<script type="module">
+import * as THREE from "three";
+import { makeStick, keyVector } from "./controls.js";
+
+const CELL = 2;          // world size of one maze cell
+const WALL_H = 1.2;
+const RADIUS = 0.36;     // player ball radius
+const SPEED = 4.8;       // units per second
+const COLS = 8;
+const ROWS = 8;
+const BG = 0x0d0f14;
+const ACCENT = 0x7cc4ff;
+
+const stage = document.getElementById("stage");
+const statEl = document.getElementById("stat");
+const overlay = document.getElementById("overlay");
+const ovEyebrow = document.getElementById("ov-eyebrow");
+const ovTitle = document.getElementById("ov-title");
+const ovText = document.getElementById("ov-text");
+const restartBtn = document.getElementById("restart");
+const againBtn = document.getElementById("ov-again");
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+stage.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(BG);
+scene.fog = new THREE.Fog(BG, 20, 60);
+
+const camera = new THREE.PerspectiveCamera(55, 1, 0.1, 300);
+const camDir = new THREE.Vector3(0, 2.9, 1).normalize();
+
+scene.add(new THREE.HemisphereLight(0xa8c8ff, 0x0b0d12, 1.25));
+const sun = new THREE.DirectionalLight(0xffffff, 2.4);
+sun.position.set(9, 16, 7);
+scene.add(sun);
+
+const groundMat = new THREE.MeshStandardMaterial({ color: 0x111520, roughness: 1, metalness: 0 });
+const wallMat = new THREE.MeshStandardMaterial({ color: 0x2b3341, roughness: 0.85, metalness: 0.05 });
+const playerMat = new THREE.MeshStandardMaterial({
+  color: ACCENT, roughness: 0.35, metalness: 0.25,
+  emissive: new THREE.Color(ACCENT).multiplyScalar(0.28),
+});
+const goalMat = new THREE.MeshStandardMaterial({
+  color: ACCENT, roughness: 0.4, metalness: 0.1,
+  emissive: new THREE.Color(ACCENT).multiplyScalar(0.9),
+});
+
+const world = new THREE.Group();
+scene.add(world);
+
+const player = new THREE.Mesh(new THREE.SphereGeometry(RADIUS, 24, 18), playerMat);
+player.position.y = RADIUS;
+world.add(player);
+
+const ring = new THREE.Mesh(new THREE.TorusGeometry(0.5, 0.07, 10, 36), goalMat);
+ring.rotation.x = -Math.PI / 2;
+ring.position.y = 0.08;
+const disc = new THREE.Mesh(
+  new THREE.CircleGeometry(0.48, 32),
+  new THREE.MeshBasicMaterial({ color: ACCENT, transparent: true, opacity: 0.16 })
+);
+disc.rotation.x = -Math.PI / 2;
+disc.position.y = 0.02;
+const goal = new THREE.Group();
+goal.add(ring, disc);
+world.add(goal);
+
+let grid = [];
+let width = 0;
+let height = 0;
+let elapsed = 0;
+let running = true;
+let won = false;
+let viewDist = 14;
+const stick = { x: 0, y: 0 };
+const keys = keyVector();
+const camTarget = new THREE.Vector3();
+const tmp = new THREE.Vector3();
+
+makeStick(document.getElementById("stick"), document.getElementById("knob"), (x, y) => {
+  stick.x = x;
+  stick.y = y;
+});
+
+function generate() {
+  const w = COLS * 2 + 1;
+  const h = ROWS * 2 + 1;
+  const g = Array.from({ length: h }, () => Array(w).fill(1));
+  const seen = Array.from({ length: ROWS }, () => Array(COLS).fill(false));
+  const stack = [[0, 0]];
+  seen[0][0] = true;
+  g[1][1] = 0;
+
+  while (stack.length) {
+    const [cx, cy] = stack[stack.length - 1];
+    const dirs = [[1, 0], [-1, 0], [0, 1], [0, -1]];
+    for (let i = dirs.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [dirs[i], dirs[j]] = [dirs[j], dirs[i]];
+    }
+    let moved = false;
+    for (const [dx, dy] of dirs) {
+      const nx = cx + dx;
+      const ny = cy + dy;
+      if (nx >= 0 && nx < COLS && ny >= 0 && ny < ROWS && !seen[ny][nx]) {
+        seen[ny][nx] = true;
+        g[cy * 2 + 1 + dy][cx * 2 + 1 + dx] = 0;
+        g[ny * 2 + 1][nx * 2 + 1] = 0;
+        stack.push([nx, ny]);
+        moved = true;
+        break;
+      }
+    }
+    if (!moved) stack.pop();
+  }
+  return { g, w, h };
+}
+
+function cellToWorld(gx, gy) {
+  return {
+    x: (gx - (width - 1) / 2) * CELL,
+    z: (gy - (height - 1) / 2) * CELL,
+  };
+}
+
+function blocked(x, z) {
+  const gx = Math.round(x / CELL + (width - 1) / 2);
+  const gy = Math.round(z / CELL + (height - 1) / 2);
+  for (let dy = -1; dy <= 1; dy++) {
+    for (let dx = -1; dx <= 1; dx++) {
+      const cx = gx + dx;
+      const cy = gy + dy;
+      if (cx < 0 || cy < 0 || cx >= width || cy >= height) return true;
+      if (grid[cy][cx] !== 1) continue;
+      const c = cellToWorld(cx, cy);
+      const half = CELL / 2;
+      const nx = Math.max(c.x - half, Math.min(x, c.x + half));
+      const nz = Math.max(c.z - half, Math.min(z, c.z + half));
+      if ((x - nx) ** 2 + (z - nz) ** 2 < RADIUS * RADIUS) return true;
+    }
+  }
+  return false;
+}
+
+function fitCamera() {
+  const vFov = (camera.fov * Math.PI) / 180;
+  const hFov = 2 * Math.atan(Math.tan(vFov / 2) * camera.aspect);
+  const wanted = 6.2;
+  viewDist = Math.max(wanted / Math.sin(vFov / 2), wanted / Math.sin(hFov / 2));
+  scene.fog.near = viewDist * 1.15;
+  scene.fog.far = viewDist * 2.7;
+  camera.far = viewDist * 6;
+  camera.updateProjectionMatrix();
+}
+
+function resize() {
+  const w = stage.clientWidth;
+  const h = stage.clientHeight;
+  if (!w || !h) return;
+  renderer.setSize(w, h, false);
+  renderer.domElement.style.width = "100%";
+  renderer.domElement.style.height = "100%";
+  camera.aspect = w / h;
+  fitCamera();
+}
+
+function build() {
+  world.clear();
+  world.add(player);
+
+  const made = generate();
+  grid = made.g;
+  width = made.w;
+  height = made.h;
+
+  const floor = new THREE.Mesh(new THREE.PlaneGeometry(width * CELL * 2.6, height * CELL * 2.6), groundMat);
+  floor.rotation.x = -Math.PI / 2;
+  world.add(floor);
+
+  const walls = [];
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      if (grid[y][x] === 1) walls.push([x, y]);
+    }
+  }
+
+  const geo = new THREE.BoxGeometry(CELL, WALL_H, CELL);
+  const mesh = new THREE.InstancedMesh(geo, wallMat, walls.length);
+  const dummy = new THREE.Object3D();
+  walls.forEach(([x, y], i) => {
+    const p = cellToWorld(x, y);
+    dummy.position.set(p.x, WALL_H / 2, p.z);
+    dummy.updateMatrix();
+    mesh.setMatrixAt(i, dummy.matrix);
+  });
+  mesh.instanceMatrix.needsUpdate = true;
+  world.add(mesh);
+
+  const start = cellToWorld(1, 1);
+  player.position.set(start.x, RADIUS, start.z);
+
+  const end = cellToWorld(width - 2, height - 2);
+  goal.position.set(end.x, 0, end.z);
+  world.add(goal);
+
+  elapsed = 0;
+  won = false;
+  running = true;
+  statEl.textContent = "0.0s";
+  overlay.hidden = true;
+
+  resize();
+  camTarget.copy(player.position);
+  camera.position.copy(camTarget).addScaledVector(camDir, viewDist);
+  camera.lookAt(camTarget);
+}
+
+function finish() {
+  won = true;
+  running = false;
+  ovEyebrow.textContent = "Cleared";
+  ovTitle.textContent = "You reached the ring";
+  ovText.textContent = `Time ${elapsed.toFixed(1)}s`;
+  overlay.hidden = false;
+}
+
+const clock = new THREE.Clock();
+
+function tick() {
+  const dt = Math.min(clock.getDelta(), 0.05);
+
+  if (running) {
+    elapsed += dt;
+    statEl.textContent = `${elapsed.toFixed(1)}s`;
+
+    let ix = stick.x + keys.x;
+    let iz = stick.y + keys.y;
+    const len = Math.hypot(ix, iz);
+    if (len > 1) {
+      ix /= len;
+      iz /= len;
+    }
+
+    const dx = ix * SPEED * dt;
+    const dz = iz * SPEED * dt;
+    if (dx && !blocked(player.position.x + dx, player.position.z)) player.position.x += dx;
+    if (dz && !blocked(player.position.x, player.position.z + dz)) player.position.z += dz;
+
+    const d = Math.hypot(player.position.x - goal.position.x, player.position.z - goal.position.z);
+    if (d < 0.62) finish();
+  }
+
+  ring.rotation.z += dt * 1.1;
+  disc.material.opacity = 0.12 + Math.sin(performance.now() / 420) * 0.06;
+
+  camTarget.set(player.position.x, 0.6, player.position.z);
+  tmp.copy(camTarget).addScaledVector(camDir, viewDist);
+  camera.position.lerp(tmp, 1 - Math.pow(0.0015, dt));
+  camera.lookAt(camTarget);
+
+  renderer.render(scene, camera);
+  requestAnimationFrame(tick);
+}
+
+window.addEventListener("resize", resize);
+window.addEventListener("orientationchange", () => setTimeout(resize, 250));
+restartBtn.addEventListener("click", build);
+againBtn.addEventListener("click", build);
+
+build();
+tick();
+
+// Read-only state, handy for checking the game from the console.
+window.game = {
+  get score() { return elapsed; },
+  get state() { return won ? "won" : running ? "playing" : "idle"; },
+  get position() { return { x: player.position.x, z: player.position.z }; },
+  get goal() { return { x: goal.position.x, z: goal.position.z }; },
+  get maze() { return { grid, width, height, cell: CELL }; },
+};
+</script>
+</body>
+</html>

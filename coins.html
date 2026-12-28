@@ -1,0 +1,296 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Coins · Games</title>
+<meta name="theme-color" content="#0d0f14">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230d0f14'/%3E%3Ccircle cx='16' cy='16' r='7' fill='%237cc4ff'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css">
+<script type="importmap">
+{ "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js" } }
+</script>
+</head>
+<body class="play">
+
+<header class="topbar">
+  <a class="back" href="./" aria-label="Back to games">←</a>
+  <span class="name">Coins</span>
+  <div class="stats">
+    <span class="stat" id="stat">0/12</span>
+    <span class="stat dim" id="timer">45s</span>
+  </div>
+  <button class="btn" id="restart" type="button">Restart</button>
+</header>
+
+<div id="stage">
+  <p class="hint">Roll with the stick, grab the coins</p>
+
+  <div class="overlay" id="overlay" hidden>
+    <div class="panel">
+      <p class="eyebrow" id="ov-eyebrow">Done</p>
+      <h2 id="ov-title">All coins collected</h2>
+      <p id="ov-text">12 coins in 0.0s</p>
+      <button class="primary" id="ov-again" type="button">Play again</button>
+      <a class="link" href="./">All games</a>
+    </div>
+  </div>
+
+  <div class="stick" id="stick">
+    <div class="ring"></div>
+    <div class="knob" id="knob"></div>
+  </div>
+</div>
+
+<script type="module">
+import * as THREE from "three";
+import { makeStick, keyVector } from "./controls.js";
+
+const ARENA = 13;            // full width of the play area
+const HALF = ARENA / 2;
+const RADIUS = 0.5;
+const SPEED = 5.4;
+const COINS = 12;
+const LIMIT = 45;            // seconds
+const BG = 0x0d0f14;
+const ACCENT = 0x7cc4ff;
+const GOLD = 0xffcc66;
+
+const stage = document.getElementById("stage");
+const statEl = document.getElementById("stat");
+const timerEl = document.getElementById("timer");
+const overlay = document.getElementById("overlay");
+const ovEyebrow = document.getElementById("ov-eyebrow");
+const ovTitle = document.getElementById("ov-title");
+const ovText = document.getElementById("ov-text");
+const restartBtn = document.getElementById("restart");
+const againBtn = document.getElementById("ov-again");
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+stage.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(BG);
+scene.fog = new THREE.Fog(BG, 18, 44);
+
+const camera = new THREE.PerspectiveCamera(52, 1, 0.1, 300);
+const ELEV = (58 * Math.PI) / 180;
+
+scene.add(new THREE.HemisphereLight(0xa8c8ff, 0x0b0d12, 1.25));
+const sun = new THREE.DirectionalLight(0xffffff, 2.4);
+sun.position.set(10, 17, 8);
+scene.add(sun);
+
+const world = new THREE.Group();
+scene.add(world);
+
+const floorMat = new THREE.MeshStandardMaterial({ color: 0x171c26, roughness: 1 });
+const wallMat = new THREE.MeshStandardMaterial({ color: 0x2b3341, roughness: 0.85 });
+const ballMat = new THREE.MeshStandardMaterial({
+  color: ACCENT, roughness: 0.3, metalness: 0.3,
+  emissive: new THREE.Color(ACCENT).multiplyScalar(0.25),
+});
+const coinMat = new THREE.MeshStandardMaterial({
+  color: GOLD, roughness: 0.35, metalness: 0.7,
+  emissive: new THREE.Color(GOLD).multiplyScalar(0.35),
+});
+
+const floor = new THREE.Mesh(new THREE.PlaneGeometry(ARENA, ARENA), floorMat);
+floor.rotation.x = -Math.PI / 2;
+world.add(floor);
+
+const wallGeo = new THREE.BoxGeometry(ARENA + 1, 1.2, 1);
+const wallGeo2 = new THREE.BoxGeometry(1, 1.2, ARENA + 1);
+[[0, -HALF - 0.5, wallGeo], [0, HALF + 0.5, wallGeo], [-HALF - 0.5, 0, wallGeo2], [HALF + 0.5, 0, wallGeo2]]
+  .forEach(([x, z, g]) => {
+    const m = new THREE.Mesh(g, wallMat);
+    m.position.set(x, 0.6, z);
+    world.add(m);
+  });
+
+const ball = new THREE.Mesh(new THREE.SphereGeometry(RADIUS, 26, 20), ballMat);
+ball.position.y = RADIUS;
+world.add(ball);
+
+const coinGeo = new THREE.CylinderGeometry(0.4, 0.4, 0.09, 22);
+const coins = [];
+for (let i = 0; i < COINS; i++) {
+  const mesh = new THREE.Mesh(coinGeo, coinMat);
+  mesh.rotation.x = Math.PI / 2;
+  const holder = new THREE.Group();
+  holder.add(mesh);
+  world.add(holder);
+  coins.push({ mesh: holder, spin: mesh, taken: false });
+}
+
+let collected = 0;
+let elapsed = 0;
+let remaining = LIMIT;
+let running = true;
+let over = false;
+let viewDist = 15;
+const stick = { x: 0, y: 0 };
+const keys = keyVector();
+const vel = new THREE.Vector3();
+const camTarget = new THREE.Vector3();
+const tmp = new THREE.Vector3();
+const axis = new THREE.Vector3();
+
+makeStick(document.getElementById("stick"), document.getElementById("knob"), (x, y) => {
+  stick.x = x;
+  stick.y = y;
+});
+
+function placeCoins() {
+  const spots = [];
+  let guard = 0;
+  while (spots.length < COINS && guard++ < 900) {
+    const x = (Math.random() - 0.5) * (ARENA - 2.6);
+    const z = (Math.random() - 0.5) * (ARENA - 2.6);
+    if (Math.hypot(x, z) < 1.9) continue;
+    if (spots.some((s) => Math.hypot(s.x - x, s.z - z) < 1.7)) continue;
+    spots.push({ x, z });
+  }
+  coins.forEach((coin, i) => {
+    const s = spots[i] || { x: 0, z: 0 };
+    coin.mesh.position.set(s.x, 0.62, s.z);
+    coin.mesh.visible = true;
+    coin.taken = false;
+  });
+}
+
+function fitCamera() {
+  const vFov = (camera.fov * Math.PI) / 180;
+  const hFov = 2 * Math.atan(Math.tan(vFov / 2) * camera.aspect);
+  const w = (ARENA + 1) * 1.02;
+  const h = (ARENA + 1) * 1.02 * Math.sin(ELEV);
+  viewDist = Math.max(w / 2 / Math.tan(hFov / 2), h / 2 / Math.tan(vFov / 2));
+  camera.position.set(0, Math.sin(ELEV) * viewDist, Math.cos(ELEV) * viewDist);
+  camera.lookAt(0, 0, 0);
+  camera.far = viewDist * 4;
+  camera.updateProjectionMatrix();
+  scene.fog.near = viewDist * 1.1;
+  scene.fog.far = viewDist * 2.4;
+}
+
+function resize() {
+  const w = stage.clientWidth;
+  const h = stage.clientHeight;
+  if (!w || !h) return;
+  renderer.setSize(w, h, false);
+  renderer.domElement.style.width = "100%";
+  renderer.domElement.style.height = "100%";
+  camera.aspect = w / h;
+  fitCamera();
+}
+
+function showOverlay(eyebrow, title, text) {
+  over = true;
+  running = false;
+  ovEyebrow.textContent = eyebrow;
+  ovTitle.textContent = title;
+  ovText.textContent = text;
+  overlay.hidden = false;
+}
+
+function build() {
+  ball.position.set(0, RADIUS, 0);
+  vel.set(0, 0, 0);
+  collected = 0;
+  elapsed = 0;
+  remaining = LIMIT;
+  running = true;
+  over = false;
+  statEl.textContent = `0/${COINS}`;
+  timerEl.textContent = `${LIMIT}s`;
+  overlay.hidden = true;
+  placeCoins();
+  resize();
+}
+
+const clock = new THREE.Clock();
+
+function tick() {
+  const dt = Math.min(clock.getDelta(), 0.05);
+
+  if (running) {
+    elapsed += dt;
+    remaining = Math.max(0, LIMIT - elapsed);
+    timerEl.textContent = `${Math.ceil(remaining)}s`;
+
+    let ix = stick.x + keys.x;
+    let iz = stick.y + keys.y;
+    const len = Math.hypot(ix, iz);
+    if (len > 1) {
+      ix /= len;
+      iz /= len;
+    }
+
+    const blend = 1 - Math.pow(0.0008, dt);
+    vel.x += (ix * SPEED - vel.x) * blend;
+    vel.z += (iz * SPEED - vel.z) * blend;
+
+    ball.position.x += vel.x * dt;
+    ball.position.z += vel.z * dt;
+
+    const edge = HALF - RADIUS;
+    if (ball.position.x > edge) { ball.position.x = edge; vel.x = 0; }
+    if (ball.position.x < -edge) { ball.position.x = -edge; vel.x = 0; }
+    if (ball.position.z > edge) { ball.position.z = edge; vel.z = 0; }
+    if (ball.position.z < -edge) { ball.position.z = -edge; vel.z = 0; }
+
+    const speed = Math.hypot(vel.x, vel.z);
+    if (speed > 0.02) {
+      axis.set(vel.z, 0, -vel.x).normalize();
+      ball.rotateOnWorldAxis(axis, (speed * dt) / RADIUS);
+    }
+
+    for (const coin of coins) {
+      if (coin.taken) continue;
+      if (Math.hypot(ball.position.x - coin.mesh.position.x, ball.position.z - coin.mesh.position.z) < 0.78) {
+        coin.taken = true;
+        coin.mesh.visible = false;
+        collected += 1;
+        statEl.textContent = `${collected}/${COINS}`;
+        if (collected === COINS) {
+          showOverlay("Cleared", "All coins collected", `${COINS} coins in ${elapsed.toFixed(1)}s`);
+        }
+      }
+    }
+
+    if (running && remaining <= 0) {
+      showOverlay("Time up", `You got ${collected} of ${COINS}`, "Give it another go.");
+    }
+  }
+
+  const now = performance.now() / 1000;
+  coins.forEach((coin, i) => {
+    if (coin.taken) return;
+    coin.spin.rotation.y += dt * 1.6;
+    coin.mesh.position.y = 0.62 + Math.sin(now * 2 + i) * 0.09;
+  });
+
+  renderer.render(scene, camera);
+  requestAnimationFrame(tick);
+}
+
+window.addEventListener("resize", resize);
+window.addEventListener("orientationchange", () => setTimeout(resize, 250));
+restartBtn.addEventListener("click", build);
+againBtn.addEventListener("click", build);
+
+build();
+tick();
+
+window.game = {
+  get score() { return collected; },
+  get time() { return remaining; },
+  get state() { return over ? "over" : "playing"; },
+  get position() { return { x: ball.position.x, z: ball.position.z }; },
+  get coins() { return coins.filter((c) => !c.taken).map((c) => ({ x: c.mesh.position.x, z: c.mesh.position.z })); },
+};
+</script>
+</body>
+</html>
